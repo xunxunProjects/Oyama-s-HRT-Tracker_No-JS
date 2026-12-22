@@ -22,6 +22,7 @@ image yourself, that operator is the one holding the data described below.
 | Account (username, password hash, 2FA)                                    | D1 `users`, `passkeys`, `backup_codes` | Username yes; password no (bcrypt hash only)                                                         |
 | Signed-in devices                                                         | D1 `sessions`                          | Yes: IP address and browser user agent                                                               |
 | Avatar                                                                    | R2 bucket                              | Yes, and public to anyone who knows your username, until you delete it                               |
+| No-JS logbook doses (only if you use `/nojs`)                             | D1 `nojs_doses` table                  | Yes. Stored unencrypted by design; the operator can read every field                                 |
 
 ## Without an account
 
@@ -210,12 +211,35 @@ in the last day and week, and account deletions by reason. It also lists the 10
 most recent sign-ups as a 4-character fragment of the user id and the hour of
 sign-up. No usernames are shown.
 
+## No-JavaScript logbook (`/nojs`)
+
+The `/nojs` pages are a separate, server-rendered convenience mode for browsers
+with JavaScript disabled, including Tor Browser at its Safest security level.
+Doses added there are **not encrypted**: they are stored in plaintext in the D1
+`nojs_doses` table, tied to your user id, with the date, optional time, drug,
+dose, unit, optional route, optional note, and creation time. The site operator
+and anyone with database access can read them.
+
+This mode is separate from the browser app: it never reads or writes the
+encrypted `content` table, `dosage_shares`, or data in your browser's
+`localStorage`. Signing in to `/nojs` uses the same account row in `users`
+(including any TOTP secret and backup-code hashes) and creates a row in the
+shared `sessions` table with the IP address and browser user agent. Signing out
+deletes that session. Passkey and admin sign-in are not offered in `/nojs`.
+
+Tor hides your network location, but it does not hide the plaintext records you
+enter in `/nojs` from the operator. Use the full browser app with encrypted
+cloud backup, `hrt-tool`, or a self-hosted instance if the operator must not be
+able to read your data. See [NOJS.md](./NOJS.md) for details.
+
 ## Deleting your data
 
 **Delete account** (Account page) requires your password, plus confirmation
 with a passkey, the current TOTP code, or a backup code if a second factor is
-configured. It immediately deletes your share links, cloud backups, sessions,
-passkeys, backup codes, account row and avatar.
+configured. It immediately deletes your share links, cloud backups, No-JS
+logbook rows (`nojs_doses`), sessions, passkeys, backup codes, account row and
+avatar. An administrator deleting an account removes the same rows, including
+`nojs_doses`.
 
 One anonymous row is then added to `deletion_log`: whether you or an admin
 deleted the account, when the account was created, and when it was deleted. It

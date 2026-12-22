@@ -38,22 +38,34 @@
             <div
                 style="
                     max-width: 42rem;
-                    margin: 12vh auto;
+                    margin: 10vh auto;
                     padding: 1.5rem;
                     font:
-                        16px/1.5 system-ui,
+                        16px/1.55 system-ui,
                         sans-serif;
                     color: #222;
-                    text-align: center;
                 "
             >
-                <h1 style="font-size: 1.25rem; margin: 0 0 0.75rem">JavaScript is required</h1>
-                <p style="margin: 0 0 1rem">
-                    This site depends on JavaScript to run. Please enable JavaScript in your browser.
+                <h1 style="font-size: 1.25rem; margin: 0 0 0.75rem">JavaScript is disabled</h1>
+                <p style="margin: 0 0 0.75rem">
+                    The full tracker needs JavaScript for local calculations and end-to-end encryption in your browser.
+                </p>
+                <p style="margin: 0 0 0.75rem">
+                    You can still log doses with the
+                    <a href="/nojs" style="color: #1d4ed8">No-JavaScript logbook</a>, a plain HTML form that works
+                    without JavaScript, including in Tor Browser at its Safest security level. You do not need to lower
+                    Tor security to use it.
+                </p>
+                <p style="margin: 0 0 0.75rem">
+                    <strong>Privacy note:</strong> the No-JavaScript logbook is server-readable: doses entered there are
+                    stored unencrypted on the server and can be read by the site operator. Tor hides your network
+                    location, not your records from the operator.
                 </p>
                 <p style="margin: 0">
-                    If you are using Tor Browser, please set its security level to &ldquo;Safer&rdquo; or lower (Safer /
-                    Standard), not &ldquo;Safest&rdquo;.
+                    For local encryption, use
+                    <a href="https://github.com/xunxunProjects/Oyama-s-HRT-Tracker-Tools" style="color: #1d4ed8"
+                        >hrt-tool</a
+                    >. You can also enable JavaScript for the full privacy-preserving tracker.
                 </p>
             </div>
         </noscript>

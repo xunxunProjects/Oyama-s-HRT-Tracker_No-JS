@@ -38,6 +38,7 @@
   - [Backup and sharing](#backup-and-sharing)
   - [Where the model comes from](#where-the-model-comes-from)
 - [Command-line tools](#command-line-tools)
+- [No-JavaScript logbook](#no-javascript-logbook)
 - [Self-hosting](#self-hosting)
 - [Contributing](#contributing)
 - [For AI contributors](#for-ai-contributors)
@@ -128,6 +129,13 @@ The offline tools live in the separate **[Oyama-s-HRT-Tracker-Tools](https://git
 - the vault, sessions and named connections are encrypted at rest.
 
 The CLI is experimental; the website does not depend on it and never handles OpenPGP keys or passphrases. Build and release downloads are in the [Tools repository](https://github.com/xunxunProjects/Oyama-s-HRT-Tracker-Tools).
+
+# No-JavaScript logbook
+
+If JavaScript is disabled, including in Tor Browser at its Safest security level, you can open the **No-JavaScript logbook** at `/nojs`. It uses plain HTML forms to add, view, delete, and export doses, and works with existing accounts (including authenticator-app codes and backup codes).
+
+> [!WARNING]
+> **The No-JavaScript logbook is server-readable.** Doses entered there are stored unencrypted in the server database and can be read by the site operator. Tor hides your network location, not your records from the operator. The full browser app keeps its local-only and end-to-end encrypted privacy model, and [`hrt-tool`](https://github.com/xunxunProjects/Oyama-s-HRT-Tracker-Tools) provides an encrypted local vault. See [docs/NOJS.md](./docs/NOJS.md) for the full scope, limits, and security design.
 
 # Self-hosting
 

@@ -134,6 +134,7 @@ export async function handleUserProfileRoute(
         await env.DB.batch([
             env.DB.prepare('DELETE FROM dosage_shares WHERE user_id = ?').bind(userId),
             env.DB.prepare('DELETE FROM content WHERE user_id = ?').bind(userId),
+            env.DB.prepare('DELETE FROM nojs_doses WHERE user_id = ?').bind(userId),
             env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId),
             env.DB.prepare('DELETE FROM passkeys WHERE user_id = ?').bind(userId),
             env.DB.prepare('DELETE FROM backup_codes WHERE user_id = ?').bind(userId),

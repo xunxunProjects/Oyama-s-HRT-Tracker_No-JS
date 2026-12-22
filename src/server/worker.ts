@@ -40,6 +40,7 @@ import { handleContentRoute } from './routes/content';
 import { handleSharesRoute } from './routes/shares';
 import { handleAuthRoute } from './routes/auth';
 import { handleSharesAccessRoute } from './routes/sharesAccess';
+import { handleNojsRequest, nojsServiceUnavailable } from './nojs';
 
 import type { Env } from './env';
 export type { Env } from './env';
@@ -340,6 +341,24 @@ export default {
 
         // 1. Static Assets (Non-API)
         if (!url.pathname.startsWith('/api/')) {
+            // Server-rendered, JavaScript-free logbook. Handled before static
+            // assets because it needs the Worker for auth, D1, and forms.
+            if (url.pathname === '/nojs' || url.pathname === '/nojs/' || url.pathname.startsWith('/nojs/')) {
+                let nojsSecret: string;
+                try {
+                    nojsSecret = getValidatedJWTSecret(env);
+                } catch (error) {
+                    console.error('No-JS mode unavailable: JWT secret configuration is invalid', error);
+                    return nojsServiceUnavailable(withSecurityHeaders);
+                }
+                try {
+                    return await handleNojsRequest(request, env, url, nojsSecret, withSecurityHeaders);
+                } catch (error) {
+                    console.error('No-JS mode failed:', error);
+                    return nojsServiceUnavailable(withSecurityHeaders);
+                }
+            }
+
             // Attach security headers (incl. CSP) to the document/assets too — without
             // this the CSP only rode on API responses and never reached the HTML page.
             const assetResponse = await env.ASSETS.fetch(request);

@@ -12,9 +12,10 @@ function isTorBrowser(): boolean {
 }
 
 /**
- * Shown to Tor Browser users (best-effort detection). The site requires
- * JavaScript; this explains that and points them at the security level that
- * keeps JavaScript on, so they are not left thinking the site is broken.
+ * Shown to Tor Browser users (best-effort detection). The full tracker needs
+ * JavaScript for local calculations and end-to-end encryption; this points
+ * them at the server-readable No-JS logbook without asking them to weaken
+ * Tor Browser's security level.
  * English only, per the request.
  */
 const JsDependencyNotice: React.FC = () => {
@@ -44,8 +45,12 @@ const JsDependencyNotice: React.FC = () => {
         <div className="shrink-0 pt-2.5 pb-1.5 text-xs text-[var(--warning)]">
             <div className="max-w-5xl mx-auto px-4 flex items-start gap-2">
                 <p className="flex-1 min-w-0">
-                    This site requires JavaScript to function. If it does not load in Tor Browser, please lower your
-                    security level to &ldquo;Safer&rdquo; or below (Safer / Standard), not &ldquo;Safest&rdquo;.
+                    The full tracker requires JavaScript. With JavaScript disabled, you can still use the{' '}
+                    <a href="/nojs" className="underline">
+                        No-JavaScript logbook
+                    </a>{' '}
+                    (server-readable: records are stored unencrypted on the server). You do not need to lower Tor
+                    Browser&rsquo;s security level to use it; for local encryption, use hrt-tool.
                 </p>
                 <button
                     onClick={dismiss}
