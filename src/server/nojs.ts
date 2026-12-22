@@ -1,9 +1,11 @@
 import bcrypt from 'bcryptjs';
 import { SignJWT, jwtVerify } from 'jose';
 import type { Env } from './env';
-import { checkRateLimit } from './rateLimit';
+import { deleteOwnAccount } from './accountDeletion';
+import { checkRateLimit, passwordCheckAllowed } from './rateLimit';
 import { getClientIP, readSmallBody } from './requestInput';
-import { consumeTOTP, verifyAndConsumeBackupCode } from './totp';
+import { consumeTOTP, generateAndStoreBackupCodes, verifyAndConsumeBackupCode } from './totp';
+import { checkStepUp } from './stepUp';
 import { isMemorialAccount, MEMORIAL_MESSAGE } from './userHelpers';
 import { reservedForAdmin, validatePassword, validateUsername } from './validation';
 import { NOJS_CSS } from './nojsStyles';
@@ -72,6 +74,7 @@ interface UserRow {
     username: string;
     password_hash: string;
     totp_secret: string | null;
+    created_at?: number | null;
 }
 
 interface BackoffRow {
@@ -119,6 +122,7 @@ function notice(kind: 'error' | 'warning' | 'info' | 'success', message: string,
 function layout(title: string, main: string, navUser?: string): string {
     const nav = navUser
         ? `<span class="who">Signed in as <strong>${escapeHtml(navUser)}</strong></span>
+                <a href="/nojs/account">Account</a>
                 <form method="post" action="/nojs/logout" class="inline-form"><button type="submit" class="link-button">Sign out</button></form>`
         : `<a href="/nojs/login">Sign in</a>
                 <a href="/nojs/register">Create account</a>`;
@@ -155,6 +159,10 @@ ${main}
 function secureResponse(ctx: Ctx, response: Response, options: { cache: string; noindex?: boolean }): Response {
     const secured = ctx.withSecurityHeaders(response);
     secured.headers.set('Content-Security-Policy', NOJS_CSP);
+    // Global no-referrer makes browsers submit forms with `Origin: null`, which
+    // defeats Origin-based CSRF checks. Same-origin keeps referrers off other
+    // sites while preserving a real Origin header on same-origin form POSTs.
+    secured.headers.set('Referrer-Policy', 'same-origin');
     secured.headers.set('Cache-Control', options.cache);
     if (options.cache === 'no-store') secured.headers.set('Pragma', 'no-cache');
     if (options.noindex) secured.headers.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
@@ -262,7 +270,16 @@ function notFound(ctx: Ctx, navUser?: string): Response {
 }
 
 function isSameOriginPost(ctx: Ctx): boolean {
+    const fetchSite = ctx.request.headers.get('Sec-Fetch-Site');
+    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
+
     const origin = ctx.request.headers.get('Origin');
+    if (origin === 'null') {
+        // Browsers with JavaScript disabled submit same-origin forms with an
+        // opaque Origin ("null"). Only accept it when Fetch Metadata still
+        // proves the request came from this origin.
+        return fetchSite === 'same-origin';
+    }
     if (origin) {
         try {
             if (new URL(origin).host !== ctx.url.host) return false;
@@ -270,8 +287,6 @@ function isSameOriginPost(ctx: Ctx): boolean {
             return false;
         }
     }
-    const fetchSite = ctx.request.headers.get('Sec-Fetch-Site');
-    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
     return true;
 }
 
@@ -413,15 +428,20 @@ function noticeForTwoFactor(method: LoginTwoFactorMethod): string {
 }
 
 function renderLanding(ctx: Ctx): Response {
+    const deletedNotice =
+        ctx.url.searchParams.get('deleted') === '1'
+            ? notice('success', 'Your account and all of its data were deleted.', 'Account deleted')
+            : '';
     const main = `<section class="hero">
     <p class="eyebrow">Server-readable convenience mode</p>
     <h1>HRT logbook without JavaScript</h1>
-    <p class="lede">Log doses with plain HTML forms. This page works with JavaScript disabled, including Tor Browser at its Safest security level.</p>
+    <p class="lede">Log doses with plain HTML forms. This page works with JavaScript disabled, including Tor Browser at its Safest security level and I2P browser profiles with JavaScript turned off.</p>
     <div class="actions">
         <a class="button primary" href="/nojs/login">Sign in</a>
         <a class="button" href="/nojs/register">Create account</a>
     </div>
 </section>
+${deletedNotice}
 
 <div class="alert warning" role="note">
     <strong>Privacy warning: this mode is server-readable.</strong>
@@ -455,15 +475,16 @@ function renderLanding(ctx: Ctx): Response {
 </section>
 
 <section class="card">
-    <h2>What this first version does</h2>
+    <h2>What this version does</h2>
     <p>This No-JS mode is intentionally small. It stores a dose logbook on the server so the pages can be rendered without any JavaScript. It uses the same account as the main app, including accounts with an authenticator app or backup codes.</p>
     <ul>
         <li>Register and sign in with a username, password, and optional authenticator or backup code</li>
         <li>Add doses with date, time, drug, dose, unit, route, and a short note</li>
         <li>Delete single doses or clear the whole logbook</li>
         <li>Export the logbook as a JSON file</li>
+        <li>Change your password, regenerate backup codes, or delete your account</li>
     </ul>
-    <p class="muted">Not included yet: forecasts, charts, labs, supplies, sharing, PDF or image export, passkey sign-in, and importing data into the main app. The JSON export is a plain archive and is not automatically imported anywhere.</p>
+    <p class="muted">Not included yet: forecasts, charts, labs, supplies, sharing, PDF or image export, passkey sign-in, account data import, and languages other than English. The JSON export is a plain archive and is not automatically imported anywhere.</p>
 </section>`;
 
     return htmlPage(ctx, {
@@ -746,6 +767,155 @@ ${options.error ? notice('error', options.error, 'Could not complete that reques
     })();
 }
 
+function stepUpRequestBody(rawCode: string): { totp_code?: string; backup_code?: string } {
+    if (!rawCode) return {};
+    return /^\d{6}$/.test(rawCode) ? { totp_code: rawCode } : { backup_code: rawCode };
+}
+
+function passwordHashFor(hash: string | null | undefined): string {
+    return hash && /^\$2[aby]\$\d{2}\$/.test(hash) ? hash : DUMMY_HASH;
+}
+
+async function verifyPassword(password: string, hash: string | null | undefined): Promise<boolean> {
+    return bcrypt.compare(password, passwordHashFor(hash)).catch(() => false);
+}
+
+async function loadAccountUser(ctx: Ctx, userId: string): Promise<UserRow | null> {
+    return ctx.env.DB.prepare('SELECT id, username, password_hash, totp_secret, created_at FROM users WHERE id = ?')
+        .bind(userId)
+        .first<UserRow>();
+}
+
+async function renderAccount(
+    ctx: Ctx,
+    session: NojsSession,
+    options: { error?: string; success?: string; generatedCodes?: string[]; status?: number } = {},
+): Promise<Response> {
+    const user = await loadAccountUser(ctx, session.userId);
+    if (!user) return requireLogin(ctx);
+    const passkeyRow = await ctx.env.DB.prepare('SELECT COUNT(*) AS cnt FROM passkeys WHERE user_id = ?')
+        .bind(user.id)
+        .first<{ cnt: number }>();
+    const backupRow = await ctx.env.DB.prepare(
+        'SELECT COUNT(*) AS cnt FROM backup_codes WHERE user_id = ? AND used_at IS NULL',
+    )
+        .bind(user.id)
+        .first<{ cnt: number }>();
+    const passkeyCount = Number(passkeyRow?.cnt ?? 0);
+    const backupCount = Number(backupRow?.cnt ?? 0);
+    const hasSecondFactor = Boolean(user.totp_secret) || passkeyCount > 0 || backupCount > 0;
+    const updated = ctx.url.searchParams.get('updated') === 'password';
+    const successMessage =
+        options.success ??
+        (!options.error && updated ? 'Password updated. Other sessions have been signed out.' : undefined);
+    const codeRequired = hasSecondFactor ? ' required' : '';
+    const codeLabel = hasSecondFactor ? 'Authenticator or backup code' : 'Authenticator or backup code (if enabled)';
+    const passkeyWarning =
+        passkeyCount > 0 && backupCount === 0
+            ? notice(
+                  'warning',
+                  'This account has a passkey but no unused backup codes. Passkey confirmation requires JavaScript; use the main app for account changes.',
+              )
+            : '';
+    const securityText = hasSecondFactor
+        ? `<p>Two-factor protection is active on this account. Enter a current 6-digit authenticator code or an unused backup code with each change below. Adding or removing authenticator apps and passkeys is only available in the main JS app.</p>
+${passkeyWarning}
+<p class="muted">${backupCount} unused backup code${backupCount === 1 ? '' : 's'} remaining.</p>`
+        : `<p class="muted">No authenticator, passkey, or backup codes are set up, so a second-factor code is not required for changes on this page.</p>`;
+    const generatedCodes = options.generatedCodes
+        ? `<section class="card">
+    <h2>New backup codes</h2>
+    <p>Store these codes somewhere safe. They are shown only once, and each code works once.</p>
+    <ol class="backup-codes">${options.generatedCodes
+        .map(code => `<li><code>${escapeHtml(code)}</code></li>`)
+        .join('')}</ol>
+</section>`
+        : '';
+
+    const main = `<h1>Account settings</h1>
+${notice(
+    'warning',
+    'These settings apply to your shared account. Doses in the No-JS logbook remain stored unencrypted on the server and can be read by the site operator. Use hrt-tool if you need local encryption.',
+    'Server-readable mode',
+)}
+${successMessage ? notice('success', successMessage, options.generatedCodes ? 'Backup codes regenerated' : 'Account updated') : ''}
+${options.error ? notice('error', options.error, 'Could not complete that request') : ''}
+${generatedCodes}
+<section class="card">
+    <h2>Security status</h2>
+    ${securityText}
+</section>
+<section class="card">
+    <h2>Change password</h2>
+    <p class="muted">Changing your password signs out all other sessions, including the main app and hrt-tool on other devices.</p>
+    <form method="post" action="/nojs/account/password">
+        <div class="form-grid">
+            <div class="field span-4">
+                <label for="current_password">Current password</label>
+                <input id="current_password" name="current_password" type="password" required maxlength="128" autocomplete="current-password">
+            </div>
+            <div class="field span-2">
+                <label for="new_password">New password</label>
+                <input id="new_password" name="new_password" type="password" required maxlength="128" autocomplete="new-password">
+            </div>
+            <div class="field span-2">
+                <label for="confirm_password">Confirm new password</label>
+                <input id="confirm_password" name="confirm_password" type="password" required maxlength="128" autocomplete="new-password">
+            </div>
+            <div class="field span-4">
+                <label for="password_code">${codeLabel}</label>
+                <input id="password_code" name="code" type="text" maxlength="32" autocomplete="one-time-code"${codeRequired}>
+            </div>
+        </div>
+        <button type="submit" class="button primary">Change password</button>
+    </form>
+</section>
+<section class="card">
+    <h2>Backup codes</h2>
+    <p>Generate eight new single-use backup codes. This replaces every existing backup code, so old codes stop working immediately.</p>
+    <form method="post" action="/nojs/account/backup-codes">
+        <div class="form-grid">
+            <div class="field span-2">
+                <label for="backup_password">Current password</label>
+                <input id="backup_password" name="password" type="password" required maxlength="128" autocomplete="current-password">
+            </div>
+            <div class="field span-2">
+                <label for="backup_code">${codeLabel}</label>
+                <input id="backup_code" name="code" type="text" maxlength="32" autocomplete="one-time-code"${codeRequired}>
+            </div>
+        </div>
+        <button type="submit" class="button">Generate new backup codes</button>
+    </form>
+</section>
+<section class="card danger-zone">
+    <h2>Delete account</h2>
+    <p>This permanently deletes your account and all server-side data: your No-JS logbook, main app cloud backups, share links, passkeys, backup codes, and sessions. Records stored only in a browser's local storage are not on the server; clear them in the main app on each device.</p>
+    <form method="post" action="/nojs/account/delete">
+        <div class="form-grid">
+            <div class="field span-2">
+                <label for="delete_password">Current password</label>
+                <input id="delete_password" name="password" type="password" required maxlength="128" autocomplete="current-password">
+            </div>
+            <div class="field span-2">
+                <label for="delete_code">${codeLabel}</label>
+                <input id="delete_code" name="code" type="text" maxlength="32" autocomplete="one-time-code"${codeRequired}>
+            </div>
+        </div>
+        <div class="confirm-row">
+            <label><input type="checkbox" name="confirm" value="DELETE" required> I understand that my account and all of its server-side data will be permanently deleted.</label>
+        </div>
+        <button type="submit" class="button danger">Delete my account</button>
+    </form>
+</section>`;
+
+    return htmlPage(ctx, {
+        title: 'Account settings',
+        main,
+        navUser: session.username,
+        status: options.status ?? 200,
+    });
+}
+
 function isValidDate(value: string): boolean {
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
     if (!match) return false;
@@ -821,8 +991,13 @@ function validateDoseForm(raw: DoseFormState): DoseValidation {
 
 async function handleRegisterPost(ctx: Ctx): Promise<Response> {
     if (!isSameOriginPost(ctx)) return forbidden(ctx);
-    const ipKey = `nojs-register-ip:${getClientIP(ctx.request, ctx.env) ?? 'unknown'}`;
-    if (!(await checkRateLimit(ctx.env, ipKey, 10))) {
+    // Deployments without a client address (I2P, Tor, proxies that strip
+    // forwarding headers) must not funnel every visitor into one 'unknown'
+    // bucket sized for a single client. Use a looser shared fallback there.
+    const ip = getClientIP(ctx.request, ctx.env);
+    const registerKey = ip ? `nojs-register-ip:${ip}` : 'nojs-register-shared';
+    const registerLimit = ip ? 10 : 30;
+    if (!(await checkRateLimit(ctx.env, registerKey, registerLimit))) {
         return rateLimited(ctx, 'Too many registration attempts. Please wait a minute and try again.');
     }
 
@@ -891,13 +1066,16 @@ async function handleLoginPost(ctx: Ctx): Promise<Response> {
         return renderLogin(ctx, { username, error: 'Enter your username and password.', status: 400 });
     }
 
-    const ipKey = `nojs-login-ip:${getClientIP(ctx.request, ctx.env) ?? 'unknown'}`;
-    if (!(await checkRateLimit(ctx.env, ipKey, 10))) {
+    // Without a client address every visitor shares one bucket, so only the
+    // per-account throttle and persistent lockout apply there. With an
+    // address, use a per-IP limit that still tolerates shared NATs/exit nodes.
+    const loginIp = getClientIP(ctx.request, ctx.env);
+    if (loginIp && !(await checkRateLimit(ctx.env, `nojs-login-ip:${loginIp}`, 30))) {
         return rateLimited(ctx, 'Too many sign-in attempts. Please wait a minute and try again.');
     }
     const account = username.toLowerCase();
     if (!(await checkRateLimit(ctx.env, `login-user:${account}`, 10))) {
-        return rateLimited(ctx, 'Too many sign-in attempts. Please wait a minute and try again.');
+        return rateLimited(ctx, 'Too many sign-in attempts from this account. Please wait a minute and try again.');
     }
 
     const now = Math.floor(Date.now() / 1000);
@@ -977,6 +1155,157 @@ async function handleLogoutPost(ctx: Ctx): Promise<Response> {
         await ctx.env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(session.sid).run();
     }
     return redirect(ctx, '/nojs', { 'Set-Cookie': clearSessionCookie(ctx.url) });
+}
+
+async function handleAccountGet(ctx: Ctx): Promise<Response> {
+    const session = await loadSession(ctx);
+    if (!session) return requireLogin(ctx);
+    return renderAccount(ctx, session);
+}
+
+async function handlePasswordChangePost(ctx: Ctx): Promise<Response> {
+    if (!isSameOriginPost(ctx)) return forbidden(ctx);
+    const session = await loadSession(ctx);
+    if (!session) return requireLogin(ctx);
+    if (!(await passwordCheckAllowed(ctx.env, session.userId))) {
+        return rateLimited(ctx, 'Too many password checks. Please wait a minute and try again.');
+    }
+    const parsed = await readForm(ctx.request);
+    if (!parsed.ok) {
+        return renderAccount(ctx, session, {
+            error: parsed.tooLarge ? 'That submission is too large.' : 'Could not read the form submission.',
+            status: parsed.tooLarge ? 413 : 400,
+        });
+    }
+    const user = await loadAccountUser(ctx, session.userId);
+    if (!user) return requireLogin(ctx);
+
+    const currentPassword = parsed.params.get('current_password') ?? '';
+    const newPassword = parsed.params.get('new_password') ?? '';
+    const confirmPassword = parsed.params.get('confirm_password') ?? '';
+    const rawCode = (parsed.params.get('code') ?? '').trim();
+
+    if (!(await verifyPassword(currentPassword, user.password_hash))) {
+        return renderAccount(ctx, session, { error: 'Current password is incorrect.', status: 401 });
+    }
+    const passVal = validatePassword(newPassword);
+    if (!passVal.valid) {
+        return renderAccount(ctx, session, {
+            error: passVal.error ?? 'Choose a stronger new password.',
+            status: 400,
+        });
+    }
+    if (newPassword !== confirmPassword) {
+        return renderAccount(ctx, session, { error: 'New passwords do not match.', status: 400 });
+    }
+    const stepUp = await checkStepUp(ctx.env, user.id, ctx.jwtSecret, stepUpRequestBody(rawCode));
+    if (stepUp === 'required') {
+        return renderAccount(ctx, session, {
+            error: 'Enter your authenticator code or a backup code to continue.',
+            status: 403,
+        });
+    }
+    if (stepUp === 'invalid') {
+        return renderAccount(ctx, session, {
+            error: 'Invalid or already-used second-factor code.',
+            status: 401,
+        });
+    }
+
+    const hashed = await bcrypt.hash(newPassword, 10);
+    await ctx.env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(hashed, user.id).run();
+    await ctx.env.DB.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').bind(user.id, session.sid).run();
+    return redirect(ctx, '/nojs/account?updated=password');
+}
+
+async function handleBackupCodesPost(ctx: Ctx): Promise<Response> {
+    if (!isSameOriginPost(ctx)) return forbidden(ctx);
+    const session = await loadSession(ctx);
+    if (!session) return requireLogin(ctx);
+    if (!(await passwordCheckAllowed(ctx.env, session.userId))) {
+        return rateLimited(ctx, 'Too many password checks. Please wait a minute and try again.');
+    }
+    const parsed = await readForm(ctx.request);
+    if (!parsed.ok) {
+        return renderAccount(ctx, session, {
+            error: parsed.tooLarge ? 'That submission is too large.' : 'Could not read the form submission.',
+            status: parsed.tooLarge ? 413 : 400,
+        });
+    }
+    const user = await loadAccountUser(ctx, session.userId);
+    if (!user) return requireLogin(ctx);
+
+    const password = parsed.params.get('password') ?? '';
+    const rawCode = (parsed.params.get('code') ?? '').trim();
+    if (!(await verifyPassword(password, user.password_hash))) {
+        return renderAccount(ctx, session, { error: 'Current password is incorrect.', status: 401 });
+    }
+    const stepUp = await checkStepUp(ctx.env, user.id, ctx.jwtSecret, stepUpRequestBody(rawCode));
+    if (stepUp === 'required') {
+        return renderAccount(ctx, session, {
+            error: 'Enter your authenticator code or a backup code to continue.',
+            status: 403,
+        });
+    }
+    if (stepUp === 'invalid') {
+        return renderAccount(ctx, session, {
+            error: 'Invalid or already-used second-factor code.',
+            status: 401,
+        });
+    }
+
+    const codes = await generateAndStoreBackupCodes(ctx.env, user.id, ctx.jwtSecret);
+    return renderAccount(ctx, session, {
+        success:
+            'New backup codes generated. Store them now; they will not be shown again. All previous backup codes no longer work.',
+        generatedCodes: codes,
+    });
+}
+
+async function handleAccountDeletePost(ctx: Ctx): Promise<Response> {
+    if (!isSameOriginPost(ctx)) return forbidden(ctx);
+    const session = await loadSession(ctx);
+    if (!session) return requireLogin(ctx);
+    if (!(await passwordCheckAllowed(ctx.env, session.userId))) {
+        return rateLimited(ctx, 'Too many password checks. Please wait a minute and try again.');
+    }
+    const parsed = await readForm(ctx.request);
+    if (!parsed.ok) {
+        return renderAccount(ctx, session, {
+            error: parsed.tooLarge ? 'That submission is too large.' : 'Could not read the form submission.',
+            status: parsed.tooLarge ? 413 : 400,
+        });
+    }
+    const user = await loadAccountUser(ctx, session.userId);
+    if (!user) return requireLogin(ctx);
+
+    const password = parsed.params.get('password') ?? '';
+    const rawCode = (parsed.params.get('code') ?? '').trim();
+    if (parsed.params.get('confirm') !== 'DELETE') {
+        return renderAccount(ctx, session, {
+            error: 'Tick the confirmation box to delete your account.',
+            status: 400,
+        });
+    }
+    if (!(await verifyPassword(password, user.password_hash))) {
+        return renderAccount(ctx, session, { error: 'Current password is incorrect.', status: 401 });
+    }
+    const stepUp = await checkStepUp(ctx.env, user.id, ctx.jwtSecret, stepUpRequestBody(rawCode));
+    if (stepUp === 'required') {
+        return renderAccount(ctx, session, {
+            error: 'Enter your authenticator code or a backup code to continue.',
+            status: 403,
+        });
+    }
+    if (stepUp === 'invalid') {
+        return renderAccount(ctx, session, {
+            error: 'Invalid or already-used second-factor code.',
+            status: 401,
+        });
+    }
+
+    await deleteOwnAccount(ctx.env, user.id, user.username, user.created_at ?? null);
+    return redirect(ctx, '/nojs?deleted=1', { 'Set-Cookie': clearSessionCookie(ctx.url) });
 }
 
 async function handleAppGet(ctx: Ctx): Promise<Response> {
@@ -1190,6 +1519,21 @@ export async function handleNojsRequest(
         if (path === '/nojs/app') {
             return isRead ? await handleAppGet(ctx) : methodNotAllowed(ctx, 'GET, HEAD');
         }
+        if (path === '/nojs/account') {
+            return isRead ? await handleAccountGet(ctx) : methodNotAllowed(ctx, 'GET, HEAD');
+        }
+        if (path === '/nojs/account/password') {
+            if (method === 'POST') return await handlePasswordChangePost(ctx);
+            return methodNotAllowed(ctx, 'POST');
+        }
+        if (path === '/nojs/account/backup-codes') {
+            if (method === 'POST') return await handleBackupCodesPost(ctx);
+            return methodNotAllowed(ctx, 'POST');
+        }
+        if (path === '/nojs/account/delete') {
+            if (method === 'POST') return await handleAccountDeletePost(ctx);
+            return methodNotAllowed(ctx, 'POST');
+        }
         if (path === '/nojs/export') {
             return isRead ? await handleExport(ctx) : methodNotAllowed(ctx, 'GET, HEAD');
         }
@@ -1229,6 +1573,7 @@ export function nojsServiceUnavailable(withSecurityHeaders: WithSecurityHeaders)
         new Response(document, { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
     );
     secured.headers.set('Content-Security-Policy', NOJS_CSP);
+    secured.headers.set('Referrer-Policy', 'same-origin');
     secured.headers.set('Cache-Control', 'no-store');
     secured.headers.set('X-Robots-Tag', 'noindex, nofollow, noarchive');
     return secured;

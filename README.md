@@ -132,7 +132,7 @@ The CLI is experimental; the website does not depend on it and never handles Ope
 
 # No-JavaScript logbook
 
-If JavaScript is disabled, including in Tor Browser at its Safest security level, you can open the **No-JavaScript logbook** at `/nojs`. It uses plain HTML forms to add, view, delete, and export doses, and works with existing accounts (including authenticator-app codes and backup codes).
+If JavaScript is disabled — for example in Tor Browser at its Safest security level, or in an I2P browser with JavaScript fully off — you can open the **No-JavaScript logbook** at `/nojs`. It uses plain HTML forms to add, view, delete, and export doses, and to change your password, regenerate backup codes, or delete your account. It works with existing accounts (including authenticator-app codes and backup codes).
 
 > [!WARNING]
 > **The No-JavaScript logbook is server-readable.** Doses entered there are stored unencrypted in the server database and can be read by the site operator. Tor hides your network location, not your records from the operator. The full browser app keeps its local-only and end-to-end encrypted privacy model, and [`hrt-tool`](https://github.com/xunxunProjects/Oyama-s-HRT-Tracker-Tools) provides an encrypted local vault. See [docs/NOJS.md](./docs/NOJS.md) for the full scope, limits, and security design.

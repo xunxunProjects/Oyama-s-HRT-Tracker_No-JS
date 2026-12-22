@@ -3,8 +3,7 @@ import bcrypt from 'bcryptjs';
 import { checkRateLimit, passwordCheckAllowed } from '../rateLimit';
 import { validateUsername, validatePassword, reservedForAdmin } from '../validation';
 import { checkStepUp } from '../stepUp';
-import { ensureCommunityVoteSchema } from '../communityVoteServer';
-import { logDeletion } from '../userHelpers';
+import { deleteOwnAccount } from '../accountDeletion';
 import { readSmallBody, readSmallJsonBody } from '../requestInput';
 
 import type { RequestContext } from '../worker';
@@ -129,34 +128,7 @@ export async function handleUserProfileRoute(
             return jsonError('TWO_FACTOR_INVALID', 'Invalid second factor', 401);
         }
 
-        const deletedAt = Math.floor(Date.now() / 1000);
-        await ensureCommunityVoteSchema(env);
-        await env.DB.batch([
-            env.DB.prepare('DELETE FROM dosage_shares WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM content WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM nojs_doses WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM passkeys WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM backup_codes WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM f2f_cli_codes WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM community_vote_ballots WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM hrt_devices WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM hrt_trusted_ips WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM hrt_pair_requests WHERE user_id = ?').bind(userId),
-            env.DB.prepare('DELETE FROM login_backoff WHERE account = ?').bind(String(user.username).toLowerCase()),
-            env.DB.prepare('DELETE FROM hrt_holds WHERE username_key = ?').bind(String(user.username).toLowerCase()),
-            env.DB.prepare(
-                "UPDATE f2f_keys SET status = 'revoked', public_key = '', revoked_at = ?, updated_at = ? WHERE user_id = ?",
-            ).bind(deletedAt, deletedAt, userId),
-            env.DB.prepare(
-                "UPDATE f2f_seats SET status = 'deleted', deleted_at = ?, updated_at = ? WHERE user_id = ?",
-            ).bind(deletedAt, deletedAt, userId),
-            env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId),
-        ]);
-        try {
-            await env.AVATAR_BUCKET.delete(`hrt-tracker-user-avatar/${userId}`);
-        } catch (e) {}
-        await logDeletion(env, 'self', user?.created_at ?? null);
+        await deleteOwnAccount(env, userId, String(user.username), user?.created_at ?? null);
         return withSecurityHeaders(
             new Response(JSON.stringify({ message: 'Account deleted' }), {
                 status: 200,

@@ -227,6 +227,20 @@ encrypted `content` table, `dosage_shares`, or data in your browser's
 shared `sessions` table with the IP address and browser user agent. Signing out
 deletes that session. Passkey and admin sign-in are not offered in `/nojs`.
 
+The `/nojs/account` page changes the same password, backup codes, and account
+row as the full app. Changing the password revokes the account's other sessions;
+regenerating backup codes replaces the stored hashes and shows the new codes
+once; deleting the account removes the same user data as deleting it in the
+full app (including `nojs_doses`) and records an anonymous deletion-log entry.
+These actions require the current password and, when the account has a second
+factor, an authenticator or backup code.
+
+When no trusted client IP is available (for example through Tor, I2P, or an
+unconfigured proxy), `/nojs` sign-in does not use a shared per-IP bucket and
+relies on the per-account limit and persistent lockout instead. New
+registrations share a 30-per-minute fallback bucket. All request logs and D1
+backups/time-travel copies may contain this plaintext data.
+
 Tor hides your network location, but it does not hide the plaintext records you
 enter in `/nojs` from the operator. Use the full browser app with encrypted
 cloud backup, `hrt-tool`, or a self-hosted instance if the operator must not be
@@ -234,8 +248,9 @@ able to read your data. See [NOJS.md](./NOJS.md) for details.
 
 ## Deleting your data
 
-**Delete account** (Account page) requires your password, plus confirmation
-with a passkey, the current TOTP code, or a backup code if a second factor is
+**Delete account** (Account page in the full app, or `/nojs/account` without
+JavaScript) requires your password, plus confirmation with a passkey, the
+current TOTP code, or a backup code if a second factor is
 configured. It immediately deletes your share links, cloud backups, No-JS
 logbook rows (`nojs_doses`), sessions, passkeys, backup codes, account row and
 avatar. An administrator deleting an account removes the same rows, including

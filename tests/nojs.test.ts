@@ -125,7 +125,7 @@ describe.skipIf(!hasSqlite)('No-JS server-readable logbook', () => {
         expect(csp).not.toContain('unsafe-inline');
         expect(csp).not.toContain('script-src');
         expect(landing.headers.get('x-content-type-options')).toBe('nosniff');
-        expect(landing.headers.get('referrer-policy')).toBe('no-referrer');
+        expect(landing.headers.get('referrer-policy')).toBe('same-origin');
         expect(landing.headers.get('x-frame-options')).toBe('SAMEORIGIN');
         expect(landing.headers.get('cache-control')).toBe('public, max-age=60');
         expect(landing.headers.get('x-robots-tag')).toBeNull();
@@ -288,10 +288,24 @@ describe.skipIf(!hasSqlite)('No-JS server-readable logbook', () => {
         const nullOrigin = await postForm(
             '/nojs/register',
             { username: 'Mallory', password: PASSWORD, confirm: PASSWORD },
-            { Origin: 'null' },
+            { Origin: 'null', 'Sec-Fetch-Site': 'same-origin' },
         );
-        expect(nullOrigin.status).toBe(403);
-        expect(Number((db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number }).cnt)).toBe(1);
+        expect(nullOrigin.status).toBe(303);
+        expect(Number((db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number }).cnt)).toBe(2);
+
+        const opaqueCrossSite = await postForm(
+            '/nojs/register',
+            { username: 'Eve', password: PASSWORD, confirm: PASSWORD },
+            { Origin: 'null', 'Sec-Fetch-Site': 'cross-site' },
+        );
+        expect(opaqueCrossSite.status).toBe(403);
+        const opaqueUnknown = await postForm(
+            '/nojs/register',
+            { username: 'Eve', password: PASSWORD, confirm: PASSWORD },
+            { Origin: 'null', 'Sec-Fetch-Site': '' },
+        );
+        expect(opaqueUnknown.status).toBe(403);
+        expect(Number((db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number }).cnt)).toBe(2);
 
         const cookie = await login();
         const crossLogout = await postForm('/nojs/logout', {}, { Origin: 'https://evil.example' });
@@ -371,8 +385,36 @@ describe.skipIf(!hasSqlite)('No-JS server-readable logbook', () => {
         expect(await backupReplay.text()).toContain('Invalid or expired code');
     });
 
-    it('rate-limits registration attempts per client', async () => {
+    it('rate-limits registration attempts per client when a trusted IP is available', async () => {
+        (env as unknown as { TRUSTED_IP_SOURCE: string }).TRUSTED_IP_SOURCE = 'cf';
         for (let i = 0; i < 10; i++) {
+            const attempt = await postForm(
+                '/nojs/register',
+                { username: 'bad name!', password: PASSWORD, confirm: PASSWORD },
+                { 'CF-Connecting-IP': '203.0.113.10' },
+            );
+            expect(attempt.status).toBe(400);
+        }
+        const limited = await postForm(
+            '/nojs/register',
+            { username: 'ValidName', password: PASSWORD, confirm: PASSWORD },
+            { 'CF-Connecting-IP': '203.0.113.10' },
+        );
+        expect(limited.status).toBe(429);
+        expect(limited.headers.get('retry-after')).toBe('60');
+        expect(db.prepare('SELECT id FROM users WHERE username = ?').get('ValidName')).toBeUndefined();
+
+        // Another client address has its own bucket.
+        const otherClient = await postForm(
+            '/nojs/register',
+            { username: 'ValidName', password: PASSWORD, confirm: PASSWORD },
+            { 'CF-Connecting-IP': '203.0.113.11' },
+        );
+        expect(otherClient.status).toBe(303);
+    });
+
+    it('uses a shared emergency registration limit instead of one unknown-client bucket for everything', async () => {
+        for (let i = 0; i < 30; i++) {
             const attempt = await postForm('/nojs/register', {
                 username: 'bad name!',
                 password: PASSWORD,
@@ -387,7 +429,6 @@ describe.skipIf(!hasSqlite)('No-JS server-readable logbook', () => {
         });
         expect(limited.status).toBe(429);
         expect(limited.headers.get('retry-after')).toBe('60');
-        expect(db.prepare('SELECT id FROM users WHERE username = ?').get('ValidName')).toBeUndefined();
     });
 
     it('adds, lists, escapes, and validates doses', async () => {
@@ -655,6 +696,312 @@ describe.skipIf(!hasSqlite)('No-JS server-readable logbook', () => {
             Number((db.prepare('SELECT COUNT(*) AS cnt FROM users WHERE id = ?').get('user-1') as { cnt: number }).cnt),
         ).toBe(0);
 
+        const after = await request('/nojs/app', { headers: { Cookie: cookie } });
+        expect(after.status).toBe(303);
+        expect(after.headers.get('location')).toBe('/nojs/login');
+    });
+
+    it('does not merge sign-in attempts from address-less clients into one per-IP bucket', async () => {
+        for (let i = 0; i < 10; i++) {
+            const attempt = await postForm('/nojs/login', {
+                username: `nobody${i}`,
+                password: 'Wrong-Password-123!',
+            });
+            expect(attempt.status).toBe(401);
+        }
+        const alice = await postForm('/nojs/login', { username: 'Alice', password: PASSWORD });
+        expect(alice.status).toBe(303);
+    });
+
+    it('requires sign-in for account settings and renders the forms without scripts', async () => {
+        const anonymous = await request('/nojs/account');
+        expect(anonymous.status).toBe(303);
+        expect(anonymous.headers.get('location')).toBe('/nojs/login');
+
+        const cookie = await login();
+        const account = await request('/nojs/account', { headers: { Cookie: cookie } });
+        const html = await account.text();
+        expect(account.status).toBe(200);
+        expect(account.headers.get('content-security-policy')).toBe(NOJS_CSP);
+        expect(account.headers.get('x-robots-tag')).toContain('noindex');
+        expect(html).toContain('Account settings');
+        expect(html).toContain('Change password');
+        expect(html).toContain('Generate new backup codes');
+        expect(html).toContain('Delete my account');
+        expect(html).toContain('action="/nojs/account/password"');
+        expect(html).toContain('href="/nojs/account"');
+        expect(html).not.toContain('<script');
+
+        const landing = await request('/nojs?deleted=1');
+        expect(landing.status).toBe(200);
+        expect(await landing.text()).toContain('Your account and all of its data were deleted.');
+    });
+
+    it('changes the password, signs out other sessions, and validates the form', async () => {
+        const NEW_PASSWORD = 'New-Str0ng-Passw0rd!2026';
+        const cookie = await login();
+        db.prepare(
+            "INSERT INTO sessions (id, user_id, device_info, ip, created_at, last_used_at) VALUES ('other-session', 'user-1', 'x', 'x', unixepoch(), unixepoch())",
+        ).run();
+
+        const csrf = await postForm(
+            '/nojs/account/password',
+            {
+                current_password: PASSWORD,
+                new_password: NEW_PASSWORD,
+                confirm_password: NEW_PASSWORD,
+            },
+            { Cookie: cookie, Origin: 'https://evil.example' },
+        );
+        expect(csrf.status).toBe(403);
+
+        const wrongCurrent = await postForm(
+            '/nojs/account/password',
+            {
+                current_password: 'Wrong-Password-123!',
+                new_password: NEW_PASSWORD,
+                confirm_password: NEW_PASSWORD,
+            },
+            { Cookie: cookie },
+        );
+        expect(wrongCurrent.status).toBe(401);
+        expect(await wrongCurrent.text()).toContain('Current password is incorrect.');
+
+        const mismatch = await postForm(
+            '/nojs/account/password',
+            {
+                current_password: PASSWORD,
+                new_password: NEW_PASSWORD,
+                confirm_password: 'Different-Passw0rd!2026',
+            },
+            { Cookie: cookie },
+        );
+        expect(mismatch.status).toBe(400);
+        expect(await mismatch.text()).toContain('New passwords do not match.');
+
+        const weak = await postForm(
+            '/nojs/account/password',
+            { current_password: PASSWORD, new_password: 'short', confirm_password: 'short' },
+            { Cookie: cookie },
+        );
+        expect(weak.status).toBe(400);
+
+        const changed = await postForm(
+            '/nojs/account/password',
+            {
+                current_password: PASSWORD,
+                new_password: NEW_PASSWORD,
+                confirm_password: NEW_PASSWORD,
+            },
+            { Cookie: cookie },
+        );
+        expect(changed.status).toBe(303);
+        expect(changed.headers.get('location')).toBe('/nojs/account?updated=password');
+
+        expect(db.prepare("SELECT id FROM sessions WHERE id = 'other-session'").get()).toBeUndefined();
+        expect(
+            Number(
+                (
+                    db.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE user_id = ?').get('user-1') as {
+                        cnt: number;
+                    }
+                ).cnt,
+            ),
+        ).toBe(1);
+
+        const oldLogin = await postForm('/nojs/login', { username: 'Alice', password: PASSWORD });
+        expect(oldLogin.status).toBe(401);
+        const newLogin = await postForm('/nojs/login', { username: 'Alice', password: NEW_PASSWORD });
+        expect(newLogin.status).toBe(303);
+
+        const account = await request('/nojs/account?updated=password', { headers: { Cookie: cookie } });
+        expect(await account.text()).toContain('Password updated. Other sessions have been signed out.');
+    });
+
+    it('requires a valid second factor for account changes when two-factor authentication is active', async () => {
+        const NEW_PASSWORD = 'New-Str0ng-Passw0rd!2026';
+        const secret = generateTOTPSecret();
+        db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(secret, 'user-1');
+        const backupCodes = await generateAndStoreBackupCodes(env, 'user-1', JWT_SECRET);
+
+        const loginResponse = await postForm('/nojs/login', {
+            username: 'Alice',
+            password: PASSWORD,
+            code: backupCodes[0],
+        });
+        expect(loginResponse.status).toBe(303);
+        const cookie = sessionCookie(loginResponse);
+
+        const missing = await postForm(
+            '/nojs/account/password',
+            { current_password: PASSWORD, new_password: NEW_PASSWORD, confirm_password: NEW_PASSWORD },
+            { Cookie: cookie },
+        );
+        expect(missing.status).toBe(403);
+        expect(await missing.text()).toContain('Enter your authenticator code or a backup code');
+
+        const invalid = await postForm(
+            '/nojs/account/password',
+            {
+                current_password: PASSWORD,
+                new_password: NEW_PASSWORD,
+                confirm_password: NEW_PASSWORD,
+                code: 'not-a-code',
+            },
+            { Cookie: cookie },
+        );
+        expect(invalid.status).toBe(401);
+        expect(await invalid.text()).toContain('Invalid or already-used second-factor code.');
+
+        const step = Math.floor(Date.now() / 1000 / 30);
+        const code = await hotp(secret, step);
+        const changed = await postForm(
+            '/nojs/account/password',
+            {
+                current_password: PASSWORD,
+                new_password: NEW_PASSWORD,
+                confirm_password: NEW_PASSWORD,
+                code,
+            },
+            { Cookie: cookie },
+        );
+        expect(changed.status).toBe(303);
+        const oldLogin = await postForm('/nojs/login', { username: 'Alice', password: PASSWORD, code });
+        expect(oldLogin.status).toBe(401);
+        expect(
+            Number(
+                (
+                    db.prepare('SELECT COUNT(*) AS cnt FROM users WHERE id = ?').get('user-1') as {
+                        cnt: number;
+                    }
+                ).cnt,
+            ),
+        ).toBe(1);
+    });
+
+    it('regenerates backup codes once, replaces the old set, and shows the new codes', async () => {
+        const secret = generateTOTPSecret();
+        db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(secret, 'user-1');
+        const oldCodes = await generateAndStoreBackupCodes(env, 'user-1', JWT_SECRET);
+        const loginResponse = await postForm('/nojs/login', {
+            username: 'Alice',
+            password: PASSWORD,
+            code: oldCodes[0],
+        });
+        expect(loginResponse.status).toBe(303);
+        const cookie = sessionCookie(loginResponse);
+
+        const missing = await postForm(
+            '/nojs/account/backup-codes',
+            { password: PASSWORD, code: '' },
+            { Cookie: cookie },
+        );
+        expect(missing.status).toBe(403);
+        expect(await missing.text()).toContain('Enter your authenticator code or a backup code');
+
+        const wrongPassword = await postForm(
+            '/nojs/account/backup-codes',
+            { password: 'Wrong-Password-123!', code: oldCodes[1] },
+            { Cookie: cookie },
+        );
+        expect(wrongPassword.status).toBe(401);
+        expect(await wrongPassword.text()).toContain('Current password is incorrect.');
+
+        const regenerated = await postForm(
+            '/nojs/account/backup-codes',
+            { password: PASSWORD, code: oldCodes[1] },
+            { Cookie: cookie },
+        );
+        expect(regenerated.status).toBe(200);
+        const html = await regenerated.text();
+        expect(html).toContain('New backup codes');
+        expect(html).toContain('Backup codes regenerated');
+        const newCodes = [...html.matchAll(/<li><code>([A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4})<\/code><\/li>/g)].map(
+            match => match[1],
+        );
+        expect(newCodes).toHaveLength(8);
+        expect(new Set(newCodes).size).toBe(8);
+        expect(
+            Number(
+                (
+                    db
+                        .prepare('SELECT COUNT(*) AS cnt FROM backup_codes WHERE user_id = ? AND used_at IS NULL')
+                        .get('user-1') as { cnt: number }
+                ).cnt,
+            ),
+        ).toBe(8);
+
+        const oldLogin = await postForm('/nojs/login', {
+            username: 'Alice',
+            password: PASSWORD,
+            code: oldCodes[2],
+        });
+        expect(oldLogin.status).toBe(401);
+        const newLogin = await postForm('/nojs/login', {
+            username: 'Alice',
+            password: PASSWORD,
+            code: newCodes[0],
+        });
+        expect(newLogin.status).toBe(303);
+    });
+
+    it('deletes the account from the No-JS page after password, second factor, and confirmation checks', async () => {
+        const secret = generateTOTPSecret();
+        db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(secret, 'user-1');
+        const backupCodes = await generateAndStoreBackupCodes(env, 'user-1', JWT_SECRET);
+        seedDose('dose-1', 'user-1');
+        const loginResponse = await postForm('/nojs/login', {
+            username: 'Alice',
+            password: PASSWORD,
+            code: backupCodes[0],
+        });
+        expect(loginResponse.status).toBe(303);
+        const cookie = sessionCookie(loginResponse);
+
+        const csrf = await postForm(
+            '/nojs/account/delete',
+            { password: PASSWORD, code: backupCodes[1], confirm: 'DELETE' },
+            { Cookie: cookie, Origin: 'https://evil.example' },
+        );
+        expect(csrf.status).toBe(403);
+
+        const unconfirmed = await postForm(
+            '/nojs/account/delete',
+            { password: PASSWORD, code: backupCodes[1] },
+            { Cookie: cookie },
+        );
+        expect(unconfirmed.status).toBe(400);
+        expect(await unconfirmed.text()).toContain('Tick the confirmation box');
+
+        const wrongPassword = await postForm(
+            '/nojs/account/delete',
+            { password: 'Wrong-Password-123!', code: backupCodes[1], confirm: 'DELETE' },
+            { Cookie: cookie },
+        );
+        expect(wrongPassword.status).toBe(401);
+
+        const missingCode = await postForm(
+            '/nojs/account/delete',
+            { password: PASSWORD, code: '', confirm: 'DELETE' },
+            { Cookie: cookie },
+        );
+        expect(missingCode.status).toBe(403);
+
+        const deleted = await postForm(
+            '/nojs/account/delete',
+            { password: PASSWORD, code: backupCodes[1], confirm: 'DELETE' },
+            { Cookie: cookie },
+        );
+        expect(deleted.status).toBe(303);
+        expect(deleted.headers.get('location')).toBe('/nojs?deleted=1');
+        expect(deleted.headers.get('set-cookie')).toContain('Max-Age=0');
+
+        for (const table of ['users', 'nojs_doses', 'sessions', 'backup_codes', 'passkeys']) {
+            expect(Number((db.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt: number }).cnt)).toBe(0);
+        }
+
+        const landing = await request('/nojs?deleted=1');
+        expect(await landing.text()).toContain('Your account and all of its data were deleted.');
         const after = await request('/nojs/app', { headers: { Cookie: cookie } });
         expect(after.status).toBe(303);
         expect(after.headers.get('location')).toBe('/nojs/login');

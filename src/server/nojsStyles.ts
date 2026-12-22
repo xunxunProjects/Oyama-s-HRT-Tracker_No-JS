@@ -527,6 +527,20 @@ code {
     font-size: 0.9em;
 }
 
+.backup-codes {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+    gap: 0.5rem 0.75rem;
+    margin: 0.75rem 0;
+    padding-left: 1.5rem;
+}
+
+.backup-codes code {
+    display: inline-block;
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+}
+
 footer {
     border-top: 1px solid var(--line);
     color: var(--muted);

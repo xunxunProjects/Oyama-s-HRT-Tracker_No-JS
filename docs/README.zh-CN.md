@@ -132,7 +132,7 @@
 
 # 无 JavaScript 记录本
 
-如果在禁用 JavaScript 的环境中浏览（包括将 Tor Browser 安全级别设为最高的 Safest），可以打开 `/nojs` 使用**无 JavaScript 记录本**。它使用纯 HTML 表单来添加、查看、删除和导出用药记录，并支持现有账户（包括验证器应用验证码和备用码）。
+如果在禁用 JavaScript 的环境中浏览（包括将 Tor Browser 安全级别设为最高的 Safest，或完全关闭 JavaScript 的 I2P 浏览器），可以打开 `/nojs` 使用**无 JavaScript 记录本**。它使用纯 HTML 表单来添加、查看、删除和导出用药记录，也可以修改密码、重新生成备用码或删除账户，并支持现有账户（包括验证器应用验证码和备用码）。
 
 > [!WARNING]
 > **无 JavaScript 记录本是服务器可读的。** 在这里填写的用药记录会以未加密形式保存在服务器数据库中，站点运营者可以读取。Tor 只隐藏您的网络位置，不能阻止运营者查看这些记录。完整网页版仍保持原有的本地存储与端到端加密隐私模型；[`hrt-tool`](https://github.com/xunxunProjects/Oyama-s-HRT-Tracker-Tools) 则提供加密的本地保管库。完整范围、限制与安全设计见 [docs/NOJS.md](./NOJS.md)。
